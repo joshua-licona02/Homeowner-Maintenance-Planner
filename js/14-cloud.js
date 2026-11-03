@@ -4,10 +4,16 @@
 //
 // Firestore layout (shared Firebase project with the budget app; firestore.rules there lets
 // only the household's Google accounts read or write households/*):
-//   households/homeops/sections/{key}   one document per part of the data (items, tasks,
-//                                       rooms, devices, panels, …) holding it as a JSON string,
-//                                       so an edit to one part never overwrites another
+//   households/homeops/sections/{key}   one document per part of the first home's data (items,
+//                                       tasks, rooms, devices, panels, …) holding it as a JSON
+//                                       string, so an edit to one part never overwrites another
 //                                       device's edit to a different part
+//   households/homeops-{id}/sections/*  the same for each additional home
+//   households/…/backups/{time}         a full copy of a home, saved before anything replaces
+//                                       or erases it (choosing a device's data at sign-in,
+//                                       restoring a backup, erasing, loading example data)
+//   households/homeops/meta/homes       the list of homes, so a home added on one device
+//                                       shows up on the others
 //
 // Each device remembers a fingerprint of every section as last synced (the "base"). Comparing
 // against it tells which sections changed on this device since then, so edits that never
@@ -21,10 +27,22 @@ const HOME_URL = "https://homeops-licona.web.app/";
 
 const APP = window.APP;
 
-const HOUSEHOLD = "homeops";
 const LINKED_KEY = "homeops.cloudLinked";
 const BASE_KEY = "homeops.cloudBase";
 const BEFORE_KEY = "homeops.beforeCloud";
+
+// The first home keeps the original cloud path and keys; other homes get their own.
+function homeId() {
+  return APP.Core.currentHomeId();
+}
+
+function homeDoc() {
+  return homeId() === "main" ? "homeops" : "homeops-" + homeId();
+}
+
+function keyFor(base) {
+  return homeId() === "main" ? base : base + ":" + homeId();
+}
 
 const SECTIONS = ["home", "locations", "items", "paints", "tasks", "projects", "users",
   "floors", "rooms", "devices", "panels", "settings", "auditLog"];
@@ -36,11 +54,20 @@ const LOCAL_SETTINGS = ["theme", "lastNotified"];
 const MAX_SECTION = 900000;
 
 let GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signInWithRedirect,
-  getRedirectResult, signOut, doc, getDocs, onSnapshot, writeBatch, serverTimestamp;
+  getRedirectResult, signOut, doc, getDoc, getDocs, setDoc, collection, onSnapshot, writeBatch, serverTimestamp;
 
 let auth = null;
 let db = null;
 let sectionsRef = null;
+let backupsRef = null;
+let homesRef = null;
+let stopHomes = null;
+
+function setRefs() {
+  sectionsRef = collection(db, "households", homeDoc(), "sections");
+  backupsRef = collection(db, "households", homeDoc(), "backups");
+  homesRef = doc(db, "households", "homeops", "meta", "homes");
+}
 
 const cloud = APP.Cloud = {
   enabled: false,
@@ -129,7 +156,7 @@ function saveBase() {
   Object.keys(synced).forEach(function (key) {
     sections[key] = fingerprint(synced[key]);
   });
-  storage("set", BASE_KEY, JSON.stringify({ uid: cloud.user && cloud.user.uid, sections: sections }));
+  storage("set", keyFor(BASE_KEY), JSON.stringify({ uid: cloud.user && cloud.user.uid, sections: sections }));
 }
 
 // Only record the base once nothing is waiting to be sent, so an unsent edit is never marked synced.
@@ -141,7 +168,7 @@ function saveBaseIfSettled() {
 
 function loadBase(uid) {
   try {
-    const base = JSON.parse(storage("get", BASE_KEY) || "null");
+    const base = JSON.parse(storage("get", keyFor(BASE_KEY)) || "null");
     return base && base.uid === uid && base.sections ? base : null;
   } catch (error) {
     return null;
@@ -326,20 +353,35 @@ function askWhichData(remote) {
   const data = APP.State.data;
   return new Promise(function (resolve) {
     cloud.choose = function (choice) {
-      if (choice === "local" && !confirm("Replace the HomeOps data in the cloud with this device's data? Every device will then show this device's version.")) {
+      if (choice === "more") {
+        const more = APP.Dom.refs.sheetRoot.querySelector("[data-cloud-more]");
+        more.hidden = !more.hidden;
         return;
+      }
+      if (choice === "local") {
+        // Overwriting the cloud is rarely right and hard to notice; make it deliberate.
+        const typed = prompt("This replaces the cloud copy of “" + data.home.name + "” on EVERY device with this device's copy (" + data.items.length + " items, " + data.tasks.length + " tasks). A backup of the cloud copy is saved first.\n\nType REPLACE to confirm:");
+        if (typed === null) {
+          return;
+        }
+        if (typed.trim().toUpperCase() !== "REPLACE") {
+          APP.Dom.toast("Nothing was replaced (you didn't type REPLACE).", "warning");
+          return;
+        }
       }
       cloud.choose = null;
       APP.Dom.closeSheet();
       resolve(choice);
     };
     APP.Dom.openSheet(
-      '<h2 class="sheet-title">Which data should we keep?</h2>' +
-      '<div class="sheet-body"><p class="cloud-p">The cloud already has HomeOps data (' + count(remote.items) + " inventory items, " + count(remote.tasks) + " tasks, " +
-      count(remote.devices) + " floor plan devices). This device has its own copy (" + data.items.length + " items, " + data.tasks.length + " tasks, " +
+      '<h2 class="sheet-title">Your home is already in the cloud</h2>' +
+      '<div class="sheet-body"><p class="cloud-p">The cloud has your saved data for this home (' + count(remote.items) + " inventory items, " + count(remote.tasks) + " tasks, " +
+      count(remote.devices) + " floor plan devices). This device has a separate copy (" + data.items.length + " items, " + data.tasks.length + " tasks, " +
       data.devices.length + " devices).</p>" +
-      '<div class="group"><button type="button" class="row row-button" data-action="cloud-choose" data-id="cloud"><span class="row-main"><strong class="accent">Use the cloud data</strong><span class="muted">Recommended if you’ve already set things up on another device. This device’s copy is kept as a backup.</span></span></button></div>' +
-      '<div class="group cloud-gap"><button type="button" class="row row-button" data-action="cloud-choose" data-id="local"><span class="row-main"><strong>Replace the cloud with this device’s data</strong><span class="muted">Every device will switch to what’s on this one.</span></span></button></div></div>'
+      '<button type="button" class="pill-btn cloud-primary" data-action="cloud-choose" data-id="cloud">Use My Cloud Data</button>' +
+      '<p class="group-foot">Recommended. This device switches to your saved data; its old copy is kept as a backup.</p>' +
+      '<button type="button" class="fp-link cloud-more-link" data-action="cloud-choose" data-id="more">Other options…</button>' +
+      '<div data-cloud-more hidden><div class="group cloud-gap"><button type="button" class="row row-button" data-action="cloud-choose" data-id="local"><span class="row-main"><strong class="text-danger">Overwrite the cloud with this device’s copy</strong><span class="muted">Only if this device has newer data than the cloud. Every device will switch to this copy. You’ll be asked to type REPLACE.</span></span></button></div></div></div>'
     );
     // A choice is required: tapping outside or pressing Esc must not dismiss it.
     const backdrop = APP.Dom.refs.sheetRoot.querySelector(".sheet-backdrop");
@@ -348,6 +390,158 @@ function askWhichData(remote) {
     }
   });
 }
+
+// ---- Backups of the cloud copy
+
+async function writeBackup(sections, reason) {
+  const json = JSON.stringify(sections);
+  if (!Object.keys(sections).length || json.length > MAX_SECTION) {
+    return;
+  }
+  try {
+    await setDoc(doc(backupsRef, new Date().toISOString()), { json: json, reason: reason, by: cloud.user ? cloud.user.email : "", at: serverTimestamp() });
+  } catch (error) {
+    console.warn("Cloud backup failed", error);
+  }
+}
+
+// Called before an action replaces or erases this home everywhere.
+cloud.backupNow = function (reason) {
+  if (cloud.ready) {
+    writeBackup(Object.assign({}, synced), reason);
+  }
+};
+
+async function downloadBackup() {
+  if (!cloud.ready) {
+    APP.Dom.toast("Sign in first to get cloud backups.", "warning");
+    return;
+  }
+  try {
+    const snap = await getDocs(backupsRef);
+    let latest = null;
+    snap.forEach(function (d) {
+      if (!latest || d.id > latest.id) {
+        latest = d;
+      }
+    });
+    if (!latest) {
+      APP.Dom.toast("No cloud backups yet. One is saved automatically before anything replaces or erases your data.");
+      return;
+    }
+    const sections = JSON.parse(latest.data().json);
+    const data = APP.Core.emptyData();
+    Object.keys(sections).forEach(function (key) {
+      data[key] = JSON.parse(sections[key]);
+    });
+    APP.Dom.download(APP.Utils.slugify(data.home.name) + "-cloud-backup-" + latest.id.slice(0, 10) + ".json", JSON.stringify(data, null, 2), "application/json");
+    APP.Dom.toast("Backup from " + new Date(latest.id).toLocaleString() + " downloaded. Restore it from Settings › Data if you need it.");
+  } catch (error) {
+    APP.Dom.toast("Couldn't get the backup: " + (error.message || error), "danger");
+  }
+}
+
+// ---- The list of homes, shared across devices
+
+function mergeHomes(remoteList) {
+  const reg = APP.Core.homes();
+  const byId = {};
+  reg.list.concat(remoteList || []).forEach(function (h) {
+    if (!byId[h.id] || (h.updatedAt || "") > (byId[h.id].updatedAt || "")) {
+      byId[h.id] = h;
+    }
+  });
+  // A fixed order, so two devices comparing lists never keep re-sending them to each other.
+  const list = Object.keys(byId).sort().map(function (id) { return byId[id]; });
+  const changed = JSON.stringify(list) !== JSON.stringify(reg.list);
+  reg.list = list;
+  return { reg: reg, changed: changed };
+}
+
+let pushingHomes = false;
+
+function pushHomes() {
+  if (!cloud.user || !homesRef || pushingHomes) {
+    return;
+  }
+  pushingHomes = true;
+  setDoc(homesRef, { json: JSON.stringify(APP.Core.homes().list), updatedAt: serverTimestamp() })
+    .catch(function (error) { console.warn("Couldn't save the list of homes", error); })
+    .then(function () { pushingHomes = false; });
+}
+
+function listenHomes() {
+  if (stopHomes) {
+    stopHomes();
+  }
+  stopHomes = onSnapshot(homesRef, function (snap) {
+    const remote = snap.exists() ? JSON.parse(snap.data().json || "[]") : [];
+    const merged = mergeHomes(remote);
+    saveHomesLocal(merged.reg);
+    // Ours has something theirs doesn't (a home added or renamed here): send it.
+    const remoteSorted = remote.slice().sort(function (a, b) { return a.id < b.id ? -1 : 1; });
+    if (JSON.stringify(merged.reg.list) !== JSON.stringify(remoteSorted)) {
+      pushHomes();
+    }
+    const current = merged.reg.list.filter(function (h) { return h.id === merged.reg.current; })[0];
+    if (current && current.deleted) {
+      // Deleted on another device: move to a home that still exists.
+      const next = merged.reg.list.filter(function (h) { return !h.deleted; })[0];
+      if (next) {
+        APP.Controller.actions["switch-home"](next.id);
+      }
+    } else if (merged.changed) {
+      refreshChrome();
+    }
+  }, function (error) { console.warn("Homes listener failed", error); });
+}
+
+let saveHomesLocal = function (reg) { APP.Core.saveHomes(reg); };
+
+// Switching homes: finish sending the old home's edits, then connect to the new one.
+cloud.beforeSwitch = function () {
+  flush();
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  cloud.ready = false;
+  synced = {};
+};
+
+cloud.afterSwitch = function () {
+  if (!db) {
+    return;
+  }
+  setRefs();
+  if (cloud.user) {
+    connect(cloud.user);
+  }
+};
+
+cloud.deleteHome = async function (id) {
+  if (!db || !cloud.user) {
+    return;
+  }
+  const path = id === "main" ? "homeops" : "homeops-" + id;
+  try {
+    const sectionsCol = collection(db, "households", path, "sections");
+    const snap = await getDocs(sectionsCol);
+    const sections = {};
+    const batch = writeBatch(db);
+    snap.forEach(function (d) {
+      sections[d.id] = d.data().json;
+      batch.delete(d.ref);
+    });
+    // Keep one last backup in case the delete was a mistake.
+    if (Object.keys(sections).length) {
+      batch.set(doc(collection(db, "households", path, "backups"), new Date().toISOString()), { json: JSON.stringify(sections), reason: "Before deleting this home", by: cloud.user.email, at: serverTimestamp() });
+    }
+    await batch.commit();
+  } catch (error) {
+    console.warn("Couldn't delete the home from the cloud", error);
+  }
+};
 
 async function connect(user) {
   cloud.user = user;
@@ -364,7 +558,7 @@ async function connect(user) {
     return;
   }
 
-  const linked = storage("get", LINKED_KEY) === user.uid;
+  const linked = storage("get", keyFor(LINKED_KEY)) === user.uid;
   const base = linked ? loadBase(user.uid) : null;
   let mode = "cloud";
 
@@ -372,13 +566,21 @@ async function connect(user) {
     mode = "upload";
   } else if (base) {
     mode = "merge";
+  } else if (APP.State.data.fresh) {
+    // A home just discovered from another device: nothing here to keep.
+    mode = "cloud";
   } else if (!linked) {
     mode = await askWhichData(remote);
+  }
+  delete APP.State.data.fresh;
+
+  if (mode === "local") {
+    await writeBackup(remote, "Before replacing with " + (navigator.platform || "another device") + "'s copy at sign-in");
   }
 
   if (mode === "cloud") {
     // Keep this device's previous copy, just in case.
-    storage("set", BEFORE_KEY, JSON.stringify(APP.State.data));
+    storage("set", keyFor(BEFORE_KEY), JSON.stringify(APP.State.data));
     Object.keys(remote).forEach(function (key) {
       applySection(key, remote[key]);
     });
@@ -396,12 +598,13 @@ async function connect(user) {
   synced = mode === "upload" || mode === "local" ? {} : Object.assign({}, remote);
   writeAll = mode === "local";
 
-  storage("set", LINKED_KEY, user.uid);
+  storage("set", keyFor(LINKED_KEY), user.uid);
   cloud.ready = true;
   APP.Core.normalize(APP.State.data);
   saveLocal();
   push();
   listen();
+  listenHomes();
   setStatus(navigator.onLine ? "synced" : "offline");
   APP.Controller.render();
 
@@ -443,8 +646,12 @@ async function leave() {
   }
   flush();
   cloud.ready = false;
-  storage("remove", LINKED_KEY);
-  storage("remove", BASE_KEY);
+  if (stopHomes) {
+    stopHomes();
+    stopHomes = null;
+  }
+  storage("remove", keyFor(LINKED_KEY));
+  storage("remove", keyFor(BASE_KEY));
   await signOut(auth);
 }
 
@@ -503,7 +710,7 @@ async function takeImport() {
       APP.Controller.route();
       return;
     }
-    storage("set", BEFORE_KEY, JSON.stringify(APP.State.data));
+    storage("set", keyFor(BEFORE_KEY), JSON.stringify(APP.State.data));
     APP.State.data = APP.Core.normalize(parsed);
     APP.Core.addAudit("info", "Data moved from the old HomeOps address.");
     APP.Core.save();
@@ -524,6 +731,7 @@ Object.assign(APP.Controller.actions, {
   "cloud-sign-out": function () { leave(); },
   "cloud-choose": function (id) { if (cloud.choose) { cloud.choose(id); } },
   "cloud-move": function () { moveData(); },
+  "cloud-download-backup": function () { downloadBackup(); },
   "cloud-open-new": function () { location.href = HOME_URL; }
 });
 
@@ -575,15 +783,27 @@ async function main() {
 
   const [appModule, authModule, fsModule] = modules;
   ({ GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signInWithRedirect, getRedirectResult, signOut } = authModule);
-  ({ doc, getDocs, onSnapshot, writeBatch, serverTimestamp } = fsModule);
+  ({ doc, getDoc, getDocs, setDoc, collection, onSnapshot, writeBatch, serverTimestamp } = fsModule);
 
   const firebaseApp = appModule.initializeApp(config, "homeops");
   auth = authModule.getAuth(firebaseApp);
   db = fsModule.initializeFirestore(firebaseApp, {
     localCache: fsModule.persistentLocalCache({ tabManager: fsModule.persistentMultipleTabManager() })
   });
-  sectionsRef = fsModule.collection(db, "households", HOUSEHOLD, "sections");
+  setRefs();
   cloud.enabled = true;
+
+  // The list of homes is shared too: send it whenever it changes here.
+  const originalSaveHomes = APP.Core.saveHomes;
+  saveHomesLocal = function (reg) { return originalSaveHomes.call(APP.Core, reg); };
+  APP.Core.saveHomes = function (reg) {
+    const before = localStorage.getItem(APP.Core.homesKey);
+    const result = saveHomesLocal(reg);
+    if (localStorage.getItem(APP.Core.homesKey) !== before && cloud.user) {
+      pushHomes();
+    }
+    return result;
+  };
 
   // Every local save also schedules a cloud save.
   const originalSave = APP.Core.save;

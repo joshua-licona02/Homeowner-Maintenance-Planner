@@ -91,7 +91,7 @@
         html.push("<h2>Paint Colors</h2>" + table(
           ["Location", "Color", "Brand", "Code", "Finish", "Surface"],
           model.paints.map(function (p) {
-            return [model.locationMap[p.locationId] ? model.locationMap[p.locationId].name : "", p.name, p.brand, p.code, p.finish, p.surface];
+            return [p.locationIds.filter(function (x) { return model.locationMap[x]; }).map(function (x) { return model.locationMap[x].name; }).join(", "), p.name, p.brand, p.code, p.finish, p.surface];
           })
         ));
       }

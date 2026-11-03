@@ -90,9 +90,9 @@
       ];
 
       data.paints = [
-        { id: "paint-1", locationId: "loc-laundry", name: "Sage Green", brand: "Benjamin Moore", code: "", finish: "Flat/Matte", surface: "Walls", hex: "#b8c9a3", notes: "" },
-        { id: "paint-2", locationId: "loc-laundry", name: "Simply White", brand: "Benjamin Moore", code: "OC-117", finish: "Semi-Gloss", surface: "Trim", hex: "#f4f1e6", notes: "" },
-        { id: "paint-3", locationId: "loc-laundry", name: "Ceiling White", brand: "Benjamin Moore", code: "", finish: "Flat/Matte", surface: "Ceiling", hex: "#f7f7f2", notes: "" }
+        { id: "paint-1", locationIds: ["loc-laundry"], name: "Sage Green", brand: "Benjamin Moore", code: "", finish: "Flat/Matte", surface: "Walls", hex: "#b8c9a3", notes: "" },
+        { id: "paint-2", locationIds: ["loc-laundry"], name: "Simply White", brand: "Benjamin Moore", code: "OC-117", finish: "Semi-Gloss", surface: "Trim", hex: "#f4f1e6", notes: "" },
+        { id: "paint-3", locationIds: ["loc-laundry"], name: "Ceiling White", brand: "Benjamin Moore", code: "", finish: "Flat/Matte", surface: "Ceiling", hex: "#f7f7f2", notes: "" }
       ];
 
       data.tasks = [
@@ -149,6 +149,18 @@
         project.supplies = project.supplies || [];
       });
 
+      // A paint can be used in several rooms; older saves had a single locationId.
+      data.paints.forEach(function (paint) {
+        if (!Array.isArray(paint.locationIds)) {
+          paint.locationIds = paint.locationId ? [paint.locationId] : [];
+        }
+        delete paint.locationId;
+      });
+
+      data.locations.forEach(function (loc) {
+        loc.group = loc.group || "";
+      });
+
       data.panels.forEach(function (panel) {
         panel.breakers = panel.breakers || [];
       });
@@ -174,7 +186,7 @@
       data.locations = (old.rooms || []).map(function (room) {
         if (room.paintColor) {
           data.paints.push({
-            id: APP.Core.createId("paint"), locationId: room.id, name: room.paintColor, brand: "",
+            id: APP.Core.createId("paint"), locationIds: [room.id], name: room.paintColor, brand: "",
             code: room.paintCode || "", finish: "", surface: "Walls", hex: "", notes: ""
           });
         }
@@ -219,13 +231,121 @@
       return data;
     },
 
+    // ---------- homes ----------
+    // Each home is its own complete set of data, saved under its own key. The first home
+    // ("main") keeps the original key so existing saves keep working.
+
+    homesKey: "homeops-homes",
+
+    homes: function () {
+      var reg = null;
+      try {
+        reg = JSON.parse(localStorage.getItem(APP.Core.homesKey) || "null");
+      } catch (error) {
+        reg = null;
+      }
+      if (!reg || !Array.isArray(reg.list) || !reg.list.length) {
+        reg = { current: "main", list: [{ id: "main", name: "", updatedAt: "" }] };
+      }
+      if (!reg.list.some(function (h) { return h.id === reg.current && !h.deleted; })) {
+        reg.current = (reg.list.filter(function (h) { return !h.deleted; })[0] || reg.list[0]).id;
+      }
+      return reg;
+    },
+
+    saveHomes: function (reg) {
+      try {
+        localStorage.setItem(APP.Core.homesKey, JSON.stringify(reg));
+      } catch (error) {
+        // storage blocked: homes still work for this session
+      }
+    },
+
+    currentHomeId: function () {
+      return APP.Core.homes().current;
+    },
+
+    storageKeyFor: function (homeId) {
+      return homeId === "main" ? APP.Config.storageKey : APP.Config.storageKey + ":" + homeId;
+    },
+
+    // Keep the home's name in the list in step with its Home Details.
+    syncHomeName: function () {
+      var reg = APP.Core.homes();
+      var name = APP.State.data && APP.State.data.home ? APP.State.data.home.name : "";
+      reg.list.forEach(function (h) {
+        if (h.id === reg.current && h.name !== name) {
+          h.name = name;
+          h.updatedAt = new Date().toISOString();
+        }
+      });
+      APP.Core.saveHomes(reg);
+    },
+
+    addHome: function (name) {
+      var reg = APP.Core.homes();
+      var id = APP.Core.createId("home");
+      var data = APP.Core.emptyData();
+      data.home.name = name;
+      data.auditLog = [{ id: APP.Core.createId("log"), time: new Date().toISOString(), type: "info", message: "Home added: " + name }];
+      reg.list.push({ id: id, name: name, updatedAt: new Date().toISOString() });
+      APP.Core.saveHomes(reg);
+      try {
+        localStorage.setItem(APP.Core.storageKeyFor(id), JSON.stringify(data));
+      } catch (error) {
+        // storage full or blocked
+      }
+      return id;
+    },
+
+    switchHome: function (id) {
+      if (APP.Cloud && APP.Cloud.beforeSwitch) {
+        APP.Cloud.beforeSwitch();
+      }
+      APP.Core.save();
+      var reg = APP.Core.homes();
+      reg.current = id;
+      APP.Core.saveHomes(reg);
+      APP.Core.load();
+      APP.Core.syncHomeName();
+      if (APP.Cloud && APP.Cloud.afterSwitch) {
+        APP.Cloud.afterSwitch();
+      }
+    },
+
+    removeHome: function (id) {
+      var reg = APP.Core.homes();
+      reg.list.forEach(function (h) {
+        if (h.id === id) {
+          h.deleted = true;
+          h.updatedAt = new Date().toISOString();
+        }
+      });
+      APP.Core.saveHomes(reg);
+      try {
+        localStorage.removeItem(APP.Core.storageKeyFor(id));
+      } catch (error) {
+        // ignore
+      }
+    },
+
     load: function () {
       var raw = null;
+      var homeId = APP.Core.currentHomeId();
 
       try {
-        raw = localStorage.getItem(APP.Config.storageKey);
+        raw = localStorage.getItem(APP.Core.storageKeyFor(homeId));
       } catch (error) {
         raw = null;
+      }
+
+      // A home added on another device starts empty here until its data arrives from the cloud.
+      if (!raw && homeId !== "main") {
+        var entry = APP.Core.homes().list.filter(function (h) { return h.id === homeId; })[0];
+        APP.State.data = APP.Core.emptyData();
+        APP.State.data.home.name = entry && entry.name ? entry.name : "New Home";
+        APP.State.data.fresh = true;
+        return;
       }
 
       if (raw) {
@@ -261,7 +381,7 @@
 
     save: function () {
       try {
-        localStorage.setItem(APP.Config.storageKey, JSON.stringify(APP.State.data));
+        localStorage.setItem(APP.Core.storageKeyFor(APP.Core.currentHomeId()), JSON.stringify(APP.State.data));
         return true;
       } catch (error) {
         APP.Core.addAudit("warning", "Browser storage is full or blocked. Download a backup to protect your data.");

@@ -29,6 +29,7 @@
         el.innerHTML = APP.Icons.svg(el.getAttribute("data-icon"));
       });
       APP.Core.load();
+      APP.Core.syncHomeName();
       APP.Controller.applyTheme();
       APP.Controller.bindEvents();
       APP.FloorPlan.bind();
@@ -179,11 +180,12 @@
       "add-item": function (id, el) {
         if (!APP.Controller.guard()) { return; }
         var loc = el.getAttribute("data-location") || (APP.State.route.view === "locations" ? APP.State.route.id : "");
-        APP.Forms.open("item", { category: "appliance", locationId: loc });
+        APP.Forms.open("item", { category: "appliance", locationId: loc, hasWarranty: false });
       },
       "add-paint": function (id, el) {
         if (!APP.Controller.guard()) { return; }
-        APP.Forms.open("paint", { locationId: el.getAttribute("data-location") || "", finish: "Flat/Matte", surface: "Walls" });
+        var at = el.getAttribute("data-location");
+        APP.Forms.open("paint", { locationIds: at ? [at] : [], finish: "Flat/Matte", surface: "Walls" });
       },
       "add-task": function (id, el) {
         if (!APP.Controller.guard()) { return; }
@@ -209,7 +211,19 @@
       // edit
       "edit-home": function () { if (APP.Controller.guard()) { APP.Forms.open("home", Object.assign({ id: "home" }, D().home)); } },
       "edit-location": function (id) { if (APP.Controller.guard()) { APP.Forms.open("location", APP.Core.find("locations", id), { deleteAction: "delete-location" }); } },
-      "edit-item": function (id) { if (APP.Controller.guard()) { APP.Forms.open("item", APP.Core.find("items", id), { deleteAction: "delete-item" }); } },
+      "edit-item": function (id) {
+        if (!APP.Controller.guard()) { return; }
+        var item = APP.Core.find("items", id);
+        APP.Forms.open("item", Object.assign({}, item, { hasWarranty: !!(item.warrantyEnd || item.warrantyProvider) }), { deleteAction: "delete-item" });
+      },
+      "remove-warranty": function (id) {
+        if (!APP.Controller.guard()) { return; }
+        var item = APP.Core.find("items", id);
+        if (!confirm("Remove the warranty from “" + item.name + "”?")) { return; }
+        item.warrantyEnd = "";
+        item.warrantyProvider = "";
+        APP.Controller.commit("Warranty removed: " + item.name, "Warranty removed");
+      },
       "edit-paint": function (id) { if (APP.Controller.guard()) { APP.Forms.open("paint", APP.Core.find("paints", id), { deleteAction: "delete-paint" }); } },
       "open-task": function (id) {
         if (!APP.Core.canEdit()) { return; }
@@ -245,9 +259,10 @@
       "delete-location": function (id) {
         var loc = APP.Core.find("locations", id);
         if (!confirm("Delete “" + loc.name + "”? Items, paints, and tasks in it will be kept but unassigned.")) { return; }
-        ["items", "paints", "tasks", "projects"].forEach(function (k) {
+        ["items", "tasks", "projects", "rooms"].forEach(function (k) {
           D()[k].forEach(function (row) { if (row.locationId === id) { row.locationId = ""; } });
         });
+        D().paints.forEach(function (p) { p.locationIds = p.locationIds.filter(function (x) { return x !== id; }); });
         APP.Core.remove("locations", id);
         location.hash = "#/locations";
         APP.Controller.commit("Location deleted: " + loc.name, "Location deleted");
@@ -275,11 +290,15 @@
       },
       "delete-project": function (id) {
         var p = APP.Core.find("projects", id);
-        if (!confirm("Delete “" + p.name + "” with its expenses, supplies, and attachments?")) { return; }
-        APP.Core.remove("projects", id);
-        APP.Files.removeFor("project", id);
-        location.hash = "#/projects";
+        if (!p || !confirm("Delete “" + p.name + "” with its expenses, supplies, and attachments?")) { return; }
+        // Save the deletion first; removing stored files can't stop it.
+        var files = APP.Model.attachmentsFor(D(), "project", id).map(function (a) { return a.id; });
+        D().projects = D().projects.filter(function (x) { return x.id !== id; });
+        D().attachments = D().attachments.filter(function (a) { return files.indexOf(a.id) === -1; });
+        APP.State.route = { view: "projects", id: "" };
         APP.Controller.commit("Project deleted: " + p.name, "Project deleted");
+        history.replaceState(null, "", "#/projects");
+        files.forEach(function (fid) { APP.Files.remove(fid); });
       },
       "delete-expense": function (id, el) {
         var p = APP.Core.find("projects", el.getAttribute("data-parent"));
@@ -357,13 +376,13 @@
         APP.Dom.toast(result.message, result.success ? "" : "warning");
       },
       "reset-demo": function () {
-        if (!confirm("Replace everything with example data?")) { return; }
+        if (!APP.Controller.confirmBig("REPLACE", "Replace everything in this home with example data?")) { return; }
         APP.State.data = APP.Core.defaultData();
         location.hash = "#/dashboard";
         APP.Controller.commit("", "Example data loaded");
       },
       "clear-all": function () {
-        if (!confirm("Erase ALL data in this browser? Download a backup first if you might need it.")) { return; }
+        if (!APP.Controller.confirmBig("ERASE", "Erase ALL data in this home? Download a backup first if you might need it.")) { return; }
         var ids = D().attachments.map(function (a) { return a.id; });
         ids.forEach(function (fid) { APP.Files.remove(fid); });
         APP.State.data = APP.Core.emptyData();
@@ -371,6 +390,52 @@
         location.hash = "#/settings";
         APP.Controller.commit("", "All data erased");
       },
+      // homes
+      "open-homes": function () { APP.Controller.homesSheet(); },
+      "switch-home": function (id) {
+        if (id === APP.Core.currentHomeId()) {
+          APP.Dom.closeSheet();
+          return;
+        }
+        APP.Core.switchHome(id);
+        APP.Dom.closeSheet();
+        APP.Controller.applyTheme();
+        history.replaceState(null, "", "#/dashboard");
+        APP.Controller.route();
+        APP.Dom.toast("Now viewing " + D().home.name);
+      },
+      "add-home": function () {
+        if (!APP.Controller.guard()) { return; }
+        var name = (prompt("Name for the new home (e.g. Lake House):") || "").trim();
+        if (!name) { return; }
+        APP.Controller.actions["switch-home"](APP.Core.addHome(name));
+      },
+      "delete-home": function () {
+        var reg = APP.Core.homes();
+        var live = reg.list.filter(function (h) { return !h.deleted; });
+        var name = D().home.name;
+        if (live.length < 2) {
+          APP.Dom.toast("This is your only home. Add another before deleting this one.", "warning");
+          return;
+        }
+        var typed = prompt("This permanently deletes “" + name + "” and all of its data on every device. Type the home's name to confirm:");
+        if (typed === null) { return; }
+        if (typed.trim().toLowerCase() !== name.trim().toLowerCase()) {
+          APP.Dom.toast("The name didn't match, so nothing was deleted.", "warning");
+          return;
+        }
+        var id = reg.current;
+        var next = live.filter(function (h) { return h.id !== id; })[0].id;
+        if (APP.Cloud && APP.Cloud.deleteHome) {
+          APP.Cloud.deleteHome(id);
+        }
+        APP.Core.switchHome(next);
+        APP.Core.removeHome(id);
+        history.replaceState(null, "", "#/settings");
+        APP.Controller.route();
+        APP.Dom.toast("Home deleted");
+      },
+
       "clear-log": function () {
         D().auditLog = [];
         APP.Controller.commit();
@@ -437,7 +502,7 @@
         });
       } else if (t.id === "backup-import") {
         APP.Controller.readJSON(t.files[0], function (parsed) {
-          if (!confirm("Replace all data in this browser with this backup?")) { return; }
+          if (!APP.Controller.confirmBig("REPLACE", "Replace all data in this home with this backup?")) { return; }
           APP.State.data = parsed.rooms && !parsed.locations ? APP.Core.normalize(APP.Core.migrateV1(parsed)) : APP.Core.normalize(parsed);
           APP.Controller.applyTheme();
           APP.Controller.commit("Backup restored.", "Backup restored");
@@ -521,6 +586,7 @@
     savers: {
       home: function (v) {
         Object.assign(D().home, v);
+        APP.Core.syncHomeName();
         APP.Controller.commit("Home details updated.", "Saved");
       },
       location: function (v, id) {
@@ -528,6 +594,11 @@
         APP.Controller.commit((r.created ? "Location added: " : "Location updated: ") + v.name, r.created ? "Location added" : "Saved");
       },
       item: function (v, id) {
+        if (!v.hasWarranty) {
+          v.warrantyEnd = "";
+          v.warrantyProvider = "";
+        }
+        delete v.hasWarranty;
         var r = APP.Controller.upsert("items", id, v, "item");
         if (r.created) {
           location.hash = "#/inventory/" + r.row.id;
@@ -599,6 +670,38 @@
         APP.Dom.closeSheet();
         APP.Reports.print(APP.Model.build(D()), v);
       }
+    },
+
+    // For actions that replace or erase a whole home: type a word to confirm, and keep a cloud
+    // backup first when signed in, since the change reaches every device.
+    confirmBig: function (word, message) {
+      var synced = APP.Cloud && APP.Cloud.ready;
+      var typed = prompt(message + (synced ? " This also changes it on all your synced devices (a cloud backup is saved first)." : "") + "\n\nType " + word + " to confirm:");
+      if (typed === null) {
+        return false;
+      }
+      if (typed.trim().toUpperCase() !== word) {
+        APP.Dom.toast("Nothing changed (you didn't type " + word + ").", "warning");
+        return false;
+      }
+      if (synced && APP.Cloud.backupNow) {
+        APP.Cloud.backupNow("Before: " + message);
+      }
+      return true;
+    },
+
+    homesSheet: function () {
+      var reg = APP.Core.homes();
+      var E = U.escapeHTML;
+      var rows = reg.list.filter(function (h) { return !h.deleted; }).map(function (h) {
+        var current = h.id === reg.current;
+        return '<button type="button" class="row row-link" data-action="switch-home" data-id="' + E(h.id) + '"><span class="row-icon accent">' + APP.Icons.svg("home") + "</span>" +
+          '<span class="row-label">' + E(current ? D().home.name : (h.name || "Home")) + "</span>" + (current ? '<span class="row-value accent">' + APP.Icons.svg("check") + "</span>" : "") + "</button>";
+      }).join("");
+      APP.Dom.openSheet('<div class="sheet-head"><button type="button" class="circle-btn" data-action="close-sheet" aria-label="Close">' + APP.Icons.svg("close") + "</button></div>" +
+        '<h2 class="sheet-title">Homes</h2><div class="sheet-body"><div class="group">' + rows + "</div>" +
+        (APP.Core.canEdit() ? '<div class="group cloud-gap"><button type="button" class="row row-link row-action" data-action="add-home"><span class="row-icon accent">' + APP.Icons.svg("plus") + '</span><span class="row-label accent">Add Another Home</span></button></div>' : "") +
+        '<p class="group-foot">Each home has its own inventory, tasks, projects, paint, and floor plan.</p></div>');
     },
 
     child: function (projectId, key, id, values, prefix, label) {

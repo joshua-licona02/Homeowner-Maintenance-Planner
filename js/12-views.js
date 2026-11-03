@@ -86,13 +86,13 @@
   }
 
   function paintRow(p, showLocation) {
-    var loc = APP.State.data.locations.filter(function (l) { return l.id === p.locationId; })[0];
+    var names = APP.State.data.locations.filter(function (l) { return p.locationIds.indexOf(l.id) > -1; }).map(function (l) { return l.name; });
     return '<button type="button" class="row paint-row" data-action="edit-paint" data-id="' + p.id + '">' +
       '<span class="swatch-bar" style="background:' + E(p.hex || "#e5e5ea") + '"></span>' +
       '<span class="row-main"><strong>' + E(p.name) + "</strong>" +
       "<span>" + E([p.brand, p.code].filter(Boolean).join(" · ")) + "</span>" +
       '<span class="muted">' + E(p.finish || "") + "</span></span>" +
-      '<span class="row-aside strong">' + E(p.surface || "") + (showLocation && loc ? '<small class="muted">' + E(loc.name) + "</small>" : "") + "</span></button>";
+      '<span class="row-aside strong">' + E(p.surface || "") + (showLocation && names.length ? '<small class="muted">' + E(names.join(", ")) + "</small>" : "") + "</span></button>";
   }
 
   function itemRow(i) {
@@ -154,8 +154,9 @@
     if (C.user) {
       return group("Sync Across Devices", kv("Signed In", C.user.email) + kv("Status", status, { html: true }) +
         (C.status === "error" ? actionRow("Try Again", "cloud-sign-in", "history") : "") +
+        actionRow("Download Latest Cloud Backup", "cloud-download-backup", "download") +
         actionRow("Sign Out", "cloud-sign-out", "users"),
-        { footer: "Every change saves to the cloud and shows up on your other devices, even after app updates. Works offline and catches up when you reconnect. Photos and receipts stay on the device they were added on." });
+        { footer: "Every change saves to the cloud and shows up on your other devices, even after app updates. Works offline and catches up when you reconnect. A cloud backup is saved automatically before anything replaces or erases your data. Photos and receipts stay on the device they were added on." });
     }
     return group("Sync Across Devices", kv("Status", status, { html: true }) + actionRow("Sign In with Google", "cloud-sign-in", "users"),
       { footer: "Sign in with the same Google account on your phone, iPad, and computer to see the same home everywhere." });
@@ -222,24 +223,36 @@
 
       return page({
         title: "Dashboard",
-        subtitle: E(m.home.name) + (m.home.address ? " · " + E(m.home.address) : ""),
+        subtitle: (APP.Core.homes().list.filter(function (h) { return !h.deleted; }).length > 1
+          ? '<button type="button" class="home-pick" data-action="open-homes">' + E(m.home.name) + " " + I.svg("chevron", "chev-down") + "</button>"
+          : E(m.home.name)) + (m.home.address ? " · " + E(m.home.address) : ""),
         actions: addMenu([["add-task", "Maintenance Task", "", "wrench"], ["add-item", "Inventory Item", "", "inventory"], ["add-project", "Project", "", "projects"], ["add-paint", "Paint Color", "", "palette"]]),
         body: body
       });
     },
 
     locations: function (m) {
-      var rows = m.locations.map(function (l) {
+      function row(l) {
         var items = m.items.filter(function (i) { return i.locationId === l.id; }).length;
-        var paints = m.paints.filter(function (p) { return p.locationId === l.id; }).length;
+        var paints = m.paints.filter(function (p) { return p.locationIds.indexOf(l.id) > -1; }).length;
         var aside = [items ? items + " item" + (items === 1 ? "" : "s") : "", paints ? paints + " paint" + (paints === 1 ? "" : "s") : ""].filter(Boolean).join(" · ");
         return linkRow(l.name, "#/locations/" + l.id, "locations", E(aside));
-      }).join("");
+      }
+      // Locations with a group (First Floor, Bedrooms…) are listed under it; the rest come last.
+      var groups = {};
+      m.locations.forEach(function (l) {
+        (groups[l.group || ""] = groups[l.group || ""] || []).push(l);
+      });
+      var names = Object.keys(groups).filter(Boolean).sort();
+      var hasGroups = names.length > 0;
+      var lists = names.map(function (g) { return group(g, groups[g].map(row).join("")); }).join("") +
+        (groups[""] ? group(hasGroups ? "Other" : "", groups[""].map(row).join("")) : "");
       return page({
         title: "Locations",
         actions: addBtn("add-location", "Add Location"),
         body: group("", linkRow("Floor Plan & Electrical Panel", "#/floorplan", "plan")) +
-          group("", rows || empty("Add rooms and areas like Kitchen, Basement, or Outside."), { footer: "Group inventory, paint colors, and tasks by room or area." })
+          (lists || group("", empty("Add rooms and areas like Kitchen, Basement, or Outside."))) +
+          '<p class="group-foot">' + (hasGroups ? "Change a location's group from its Edit screen." : "Tip: give locations a group (First Floor, Bedrooms, Outside…) to sort them into sections.") + "</p>"
       });
     },
 
@@ -249,7 +262,7 @@
         return APP.Views.notFound("Location", "#/locations");
       }
       var items = m.items.filter(function (i) { return i.locationId === id; }).sort(U.byName);
-      var paints = m.paints.filter(function (p) { return p.locationId === id; });
+      var paints = m.paints.filter(function (p) { return p.locationIds.indexOf(id) > -1; });
       var tasks = m.tasks.filter(function (t) { return t.locationId === id && !t.isDone; });
       var projects = m.projects.filter(function (p) { return p.locationId === id; });
       var can = APP.Core.canEdit();
@@ -316,7 +329,10 @@
             (circuit ? kv("Breaker", circuit.label, { action: "fp-focus-item", id: id }) : "")) +
           group("Details", kv("Type", I.categoryLabel(i.category)) + kv("Brand", i.brand) + kv("Model", i.model) + kv("Serial Number", i.serial)) +
           group("Purchase Information", kv("Date", U.date(i.purchaseDate)) + kv("Price", i.purchasePrice !== "" && i.purchasePrice !== undefined ? U.currency(i.purchasePrice, true) : "") + kv("Store / Installer", i.store)) +
-          group("Warranty", kv("Expires", wText, { valueCls: wCls }) + kv("Provider", i.warrantyProvider)) +
+          group("Warranty", i.warrantyEnd || i.warrantyProvider
+            ? kv("Expires", wText, { valueCls: wCls }) + kv("Provider", i.warrantyProvider) +
+              (APP.Core.canEdit() ? '<button type="button" class="row row-link row-action" data-action="remove-warranty" data-id="' + id + '"><span class="row-icon text-danger">' + I.svg("trash") + '</span><span class="row-label text-danger">Remove Warranty</span></button>' : "")
+            : '<div class="row row-empty">No warranty</div>' + (APP.Core.canEdit() ? actionRow("Add a Warranty", "edit-item", "shield", ' data-id="' + id + '"') : "")) +
           group("Maintenance Tasks", tasks.map(function (t) { return taskRow(t, { hideSubject: true }); }).join("") +
             (APP.Core.canEdit() ? actionRow("Add Maintenance Task", "add-task", "plus", ' data-item="' + id + '"') : "") || empty("No tasks.")) +
           (history.length ? group("Service History", history.map(function (h) {
@@ -384,13 +400,15 @@
       return page({
         title: "Warranties",
         back: "#/dashboard",
-        body: groups || '<div class="empty-card">Add a warranty expiration date to any inventory item to track it here.</div>'
+        body: groups || '<div class="empty-card">No warranties yet. That’s fine: items without one simply aren’t listed here. To track one, turn on “Has a Warranty” when editing an item.</div>'
       });
     },
 
     paints: function (m) {
       var body = m.locations.concat([{ id: "", name: "Unassigned" }]).map(function (l) {
-        var list = m.paints.filter(function (p) { return l.id ? p.locationId === l.id : !m.locationMap[p.locationId]; });
+        var list = m.paints.filter(function (p) {
+          return l.id ? p.locationIds.indexOf(l.id) > -1 : !p.locationIds.some(function (x) { return m.locationMap[x]; });
+        });
         return list.length ? group(l.name, list.map(function (p) { return paintRow(p); }).join("")) : "";
       }).join("");
       return page({
@@ -461,7 +479,8 @@
           (p.notes ? group("Notes", '<div class="row notes">' + E(p.notes) + "</div>") : "") +
           group("Expenses", expenseRows || empty("No expenses recorded.")) +
           group("Supplies", supplyRows || empty("No supplies listed.")) +
-          attachmentsGroup("project", id)
+          attachmentsGroup("project", id) +
+          (can ? '<div class="group danger-group"><button type="button" class="row row-button text-danger" data-action="delete-project" data-id="' + id + '">Delete Project</button></div>' : "")
       });
     },
 
@@ -471,7 +490,9 @@
       return page({
         title: "Settings",
         body: cloudGroup() +
-          group("Home", linkRow(m.home.name, "#/settings/home", "home", E(m.home.address || ""))) +
+          group("Home", linkRow(m.home.name, "#/settings/home", "home", E(m.home.address || "")) +
+            actionRow(APP.Core.homes().list.filter(function (h) { return !h.deleted; }).length > 1 ? "Switch or Add a Home" : "Add Another Home", "open-homes", "plus"),
+            { footer: "Own more than one place? Each home keeps its own inventory, tasks, paint, and floor plan." }) +
           group("Household", linkRow("Users & Sharing", "#/settings/users", "users", m.users.length + " member" + (m.users.length === 1 ? "" : "s")) +
             kv("Acting As", E(user.name) + ' <span class="badge">' + E(user.role) + "</span>", { html: true })) +
           group("Planning", linkRow("Notifications", "#/settings/notifications", "bell", E(U.time12(m.settings.notifyTime))) +

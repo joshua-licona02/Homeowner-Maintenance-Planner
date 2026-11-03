@@ -2,7 +2,7 @@
    App files are fetched fresh when online (so updates show up right away) and served from the
    cache when offline. Your data is never stored here: it lives in localStorage and the cloud,
    so updates never touch it. Bump CACHE when shipping changes. */
-var CACHE = "homeops-v5";
+var CACHE = "homeops-v6";
 
 // Only the app's own files and its CDN libraries are cached; Firebase sign-in and live sync
 // traffic always goes straight to the network.

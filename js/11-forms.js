@@ -28,6 +28,18 @@
     );
   }
 
+  function locationChoices() {
+    return APP.State.data.locations.slice().sort(APP.Utils.byName).map(function (l) {
+      return { value: l.id, label: l.name + (l.group ? " · " + l.group : "") };
+    });
+  }
+
+  function locationGroups() {
+    var seen = {};
+    APP.State.data.locations.forEach(function (l) { if (l.group) { seen[l.group] = true; } });
+    return Object.keys(seen).sort();
+  }
+
   function userOptions() {
     return [{ value: "", label: "Anyone" }].concat(APP.State.data.users.map(function (u) { return { value: u.id, label: u.name }; }));
   }
@@ -47,7 +59,10 @@
     },
     location: function () {
       return [
-        { section: "Info", fields: [{ name: "name", label: "Name", type: "text", required: true, placeholder: "e.g. Kitchen" }] },
+        { section: "Info", fields: [
+          { name: "name", label: "Name", type: "text", required: true, placeholder: "e.g. Kitchen" },
+          { name: "group", label: "Group", type: "text", placeholder: "e.g. First Floor, Bedrooms", suggest: locationGroups() }
+        ] },
         { section: "Notes", fields: [{ name: "notes", label: "Notes", type: "textarea" }] }
       ];
     },
@@ -69,8 +84,9 @@
           { name: "store", label: "Store / Installer", type: "text" }
         ] },
         { section: "Warranty", fields: [
-          { name: "warrantyEnd", label: "Expires", type: "date" },
-          { name: "warrantyProvider", label: "Provider", type: "text" }
+          { name: "hasWarranty", label: "Has a Warranty", type: "toggle" },
+          { name: "warrantyEnd", label: "Expires", type: "date", showWhen: "hasWarranty=on" },
+          { name: "warrantyProvider", label: "Provider", type: "text", showWhen: "hasWarranty=on" }
         ] },
         { section: "Notes", fields: [{ name: "notes", label: "Notes", type: "textarea" }] }
       ];
@@ -83,8 +99,10 @@
           { name: "code", label: "Color Code", type: "text" },
           { name: "hex", label: "Swatch", type: "color" }
         ] },
+        { section: "Rooms / Locations (pick all that use this color)", fields: [
+          { name: "locationIds", label: "Locations", type: "multi", options: locationChoices(), empty: "Add locations first (Locations tab)." }
+        ] },
         { section: "Where", fields: [
-          { name: "locationId", label: "Location", type: "select", options: locationOptions("Unassigned") },
           { name: "surface", label: "Surface", type: "select", options: opts(SURFACES) },
           { name: "finish", label: "Finish", type: "select", options: opts(FINISHES) }
         ] },
@@ -251,7 +269,8 @@
           { name: "amps", label: "Size", type: "select", options: FP.amps() },
           { name: "poles", label: "Poles", type: "select", options: [{ value: 1, label: "Single-pole (120V)" }, { value: 2, label: "Double-pole (240V)" }] },
           { name: "type", label: "Type", type: "select", options: FP.breakerTypes() },
-          { name: "slot", label: "Slot #", type: "number", min: 1, required: true }
+          { name: "slot", label: "Slot #", type: "number", min: 1, required: true },
+          { name: "color", label: "Circuit Color", type: "select", options: FP.breakerColors() }
         ] },
         { section: "Notes", fields: [{ name: "notes", label: "Notes", type: "textarea" }] }
       ];
@@ -290,6 +309,14 @@
       return '<div class="row row-stack"' + show + '><textarea id="' + id + '" name="' + f.name + '" rows="3" aria-label="' + E(f.label) + '"' + (ph || ' placeholder="' + E(f.label) + '"') + ">" + E(v) + "</textarea></div>";
     }
 
+    if (f.type === "multi") {
+      var chosen = Array.isArray(v) ? v : (v ? [v] : []);
+      return '<div class="row row-stack multi-list"' + show + ">" + (f.options.length ? f.options.map(function (o, i) {
+        return '<label class="multi-opt"><input type="checkbox" name="' + f.name + '" value="' + E(o.value) + '" id="' + id + "-" + i + '"' +
+          (chosen.indexOf(o.value) > -1 ? " checked" : "") + "><span>" + E(o.label) + "</span></label>";
+      }).join("") : '<span class="muted">' + E(f.empty || "Nothing to choose yet.") + "</span>") + "</div>";
+    }
+
     if (f.type === "toggle") {
       return '<label class="row"' + show + ' for="' + id + '"><span class="row-label">' + E(f.label) + '</span>' +
         '<span class="switch"><input type="checkbox" id="' + id + '" name="' + f.name + '"' + (v ? " checked" : "") + '><span class="switch-track"></span></span></label>';
@@ -306,7 +333,9 @@
       control = '<input id="' + id + '" name="' + f.name + '" type="color" value="' + E(v || "#d9d4c7") + '">';
     } else {
       control = '<input id="' + id + '" name="' + f.name + '" type="' + f.type + '" value="' + E(v) + '"' + req + ph +
-        (f.min !== undefined ? ' min="' + f.min + '"' : "") + (f.step ? ' step="' + f.step + '"' : "") + ">";
+        (f.min !== undefined ? ' min="' + f.min + '"' : "") + (f.step ? ' step="' + f.step + '"' : "") +
+        (f.suggest && f.suggest.length ? ' list="' + id + '-list" autocomplete="off"' : "") + ">" +
+        (f.suggest && f.suggest.length ? '<datalist id="' + id + '-list">' + f.suggest.map(function (x) { return '<option value="' + E(x) + '">'; }).join("") + "</datalist>" : "");
     }
 
     return '<label class="row"' + show + ' for="' + id + '"><span class="row-label">' + E(f.label) + (f.required ? ' <i class="req">*</i>' : "") + "</span>" +
@@ -356,7 +385,8 @@
         var rule = row.getAttribute("data-show-when").split("=");
         var input = form.elements[rule[0]];
         var allowed = rule[1].split("|");
-        var visible = input && allowed.indexOf(input.value) > -1;
+        var value = input && input.type === "checkbox" ? (input.checked ? "on" : "") : input && input.value;
+        var visible = input && allowed.indexOf(value) > -1;
         row.hidden = !visible;
       });
     },
@@ -365,6 +395,10 @@
       var out = {};
       DEFS[type]().forEach(function (group) {
         group.fields.forEach(function (f) {
+          if (f.type === "multi") {
+            out[f.name] = APP.Dom.queryAll('input[name="' + f.name + '"]:checked', form).map(function (c) { return c.value; });
+            return;
+          }
           var el = form.elements[f.name];
           if (!el) {
             return;
@@ -385,8 +419,8 @@
       var missing = [];
       DEFS[type]().forEach(function (group) {
         group.fields.forEach(function (f) {
-          var el = form.elements[f.name];
-          var row = el && el.closest(".row");
+          var el = f.type === "multi" ? null : form.elements[f.name];
+          var row = el && el.closest && el.closest(".row");
           if (f.required && el && !String(el.value).trim() && !(row && row.hidden)) {
             missing.push(f.label);
             if (row) {

@@ -56,6 +56,11 @@
     { id: "other", label: "Junctions", types: ["other"] }
   ];
 
+  // Named choices for a breaker's circuit color (the plan and panel use it for everything on that breaker).
+  var BREAKER_COLORS = [["Blue", "#007aff"], ["Orange", "#ff9500"], ["Green", "#34c759"], ["Purple", "#af52de"], ["Pink", "#ff2d55"],
+    ["Teal", "#30b0c7"], ["Gold", "#d4a400"], ["Brown", "#a2845e"], ["Indigo", "#5856d6"], ["Red", "#ff3b30"], ["Sea Green", "#00a896"],
+    ["Olive", "#7c9a2d"], ["Sky", "#5ac8fa"], ["Magenta", "#d63ad6"], ["Gray", "#8e8e93"], ["Black", "#3a3a3c"]];
+
   var ROOM_COLORS = { blue: "#5ac8fa", green: "#34c759", yellow: "#ffcc00", orange: "#ff9500", red: "#ff6961", purple: "#bf5af2", gray: "#8e8e93", brown: "#a2845e" };
   var SYMBOL_SIZES = { S: 0.75, M: 1, L: 1.35 };
   var PREFS_KEY = "homeops-floorplan-view";
@@ -138,7 +143,7 @@
     var n = 0;
     D().panels.forEach(function (p) {
       sortedBreakers(p).forEach(function (b) {
-        var info = { b: b, p: p, color: PALETTE[n % PALETTE.length], num: slotLabel(b) };
+        var info = { b: b, p: p, color: b.color || PALETTE[n % PALETTE.length], num: slotLabel(b) };
         n += 1;
         idx.breakers[b.id] = info;
         idx.list.push(info);
@@ -663,7 +668,7 @@
         fed.map(function (p) {
           return grp("Feeds", '<button type="button" class="row row-link" data-action="fp-panel" data-id="' + p.id + '"><span class="row-icon accent">' + I.svg("electrical") + '</span><span class="row-main"><strong>' + E(p.name) + '</strong><span class="muted">' + p.breakers.length + " breaker" + (p.breakers.length === 1 ? "" : "s") + " — all lit on the plan</span></span>" + I.svg("chevron", "chev") + "</button>");
         }).join("") +
-        (byFloor(direct, idx, st) || '<div class="fp-hint-card">Nothing is mapped to this breaker yet.' + (can ? " Switch to <strong>Wire</strong> and tap devices on the plan to connect them." : "") + "</div>") +
+        (byFloor(direct, idx, st) || '<div class="fp-hint-card">Nothing is mapped to this breaker yet.' + (can ? " Tap <strong>Wire Devices</strong> below, then tap devices on the plan to connect them." : "") + "</div>") +
         (b.notes ? grp("Notes", '<div class="row notes">' + E(b.notes) + "</div>") : "") +
         (can ? '<div class="fp-actions"><button type="button" class="pill-btn pill-light" data-action="fp-edit-breaker" data-id="' + b.id + '">Edit Breaker</button>' +
           (st.mode !== "wire" ? '<button type="button" class="pill-btn" data-action="fp-mode" data-id="wire">Wire Devices</button>' : "") + "</div>" : "");
@@ -772,9 +777,15 @@
       var floors = '<div class="fp-bar">' + d.floors.map(function (f) { return chip("fp-floor", f.id, E(f.name), f.id === floor.id); }).join("") +
         (can ? chip("fp-add-floor", "", I.svg("plus") + "Floor", false, ' title="Add floor"') : "") + "</div>";
 
-      var modes = can ? '<div class="segmented fp-modes" role="tablist">' + [["view", "View"], ["arrange", "Arrange"], ["wire", "Wire"]].map(function (m) {
-        return '<button type="button" role="tab" aria-selected="' + (st.mode === m[0]) + '" class="' + (st.mode === m[0] ? "is-active" : "") + '" data-action="fp-mode" data-id="' + m[0] + '">' + m[1] + "</button>";
-      }).join("") + "</div>" : "";
+      // Editing is tucked behind a small "Edit Plan" button, away from the floor tabs, so a stray
+      // tap can't start moving things. While editing, a bar makes the mode obvious.
+      var editBar = can && st.mode !== "view"
+        ? '<div class="fp-editbar"><span class="fp-editbar-label">' + I.svg("edit") + "Editing</span>" +
+          '<div class="segmented fp-modes" role="tablist">' + [["arrange", "Move & Add"], ["wire", "Wire Breakers"]].map(function (m) {
+            return '<button type="button" role="tab" aria-selected="' + (st.mode === m[0]) + '" class="' + (st.mode === m[0] ? "is-active" : "") + '" data-action="fp-mode" data-id="' + m[0] + '">' + m[1] + "</button>";
+          }).join("") + "</div>" +
+          '<button type="button" class="pill-btn fp-done" data-action="fp-mode" data-id="view">Done</button></div>'
+        : "";
 
       var onFloor = d.devices.filter(function (x) { return x.floorId === floor.id; });
       var filter = '<div class="fp-bar fp-scroll" role="group" aria-label="Show">' + '<span class="fp-bar-label">Show</span>' +
@@ -785,13 +796,14 @@
         }).join("") + "</div>";
 
       var view = '<div class="fp-bar fp-scroll">' + chip("fp-labels", "", "Labels", st.labels) + chip("fp-colors", "", "Circuit Colors", st.colors) +
-        chip("fp-size", "", "Symbols: " + ({ S: "Small", M: "Medium", L: "Large" }[st.size] || "Medium"), false, ' title="Change symbol size"') + "</div>";
+        chip("fp-size", "", "Symbols: " + ({ S: "Small", M: "Medium", L: "Large" }[st.size] || "Medium"), false, ' title="Change symbol size"') +
+        (can && st.mode === "view" ? '<button type="button" class="chip chip-quiet" data-action="fp-mode" data-id="arrange">' + I.svg("edit") + "Edit Plan</button>" : "") + "</div>";
 
       var selInfo = st.sel && st.sel.kind === "breaker" ? idx.breakers[st.sel.id] : null;
       var hint = "";
       var tools = "";
       if (st.mode === "arrange") {
-        tools = '<div class="fp-bar fp-tools">' + ["room"].concat(TYPE_ORDER, ["panel"]).map(function (t) {
+        tools = '<div class="fp-bar fp-tools fp-scroll">' + ["room"].concat(TYPE_ORDER, ["panel"]).map(function (t) {
           var label = t === "room" ? "Room" : t === "panel" ? "Panel" : TYPES[t].tool;
           return chip("fp-tool", t, symbolIcon(t) + label, st.tool === t);
         }).join("") + "</div>";
@@ -831,8 +843,8 @@
         "</aside>";
 
       return shell(
-        '<div class="fp-toolbar">' + floors + modes + "</div>" +
-        '<div class="fp-layout"><div class="fp-main-col">' + filter + view + tools +
+        '<div class="fp-toolbar">' + floors + "</div>" +
+        '<div class="fp-layout"><div class="fp-main-col">' + filter + view + editBar + tools +
           (hint ? '<p class="fp-hint">' + hint + "</p>" : "") + canvas + legend +
           '<div class="fp-selection">' + selectionHTML(idx, lit, st) + "</div></div>" + side + "</div>",
         E(floor.name) + " · " + fmtFt(floor.width) + " × " + fmtFt(floor.depth) + " · " + U.number(area) + " sq ft",
@@ -934,6 +946,9 @@
       brands: function () { return [{ value: "", label: "Unknown" }].concat(BRANDS.map(function (b) { return { value: b, label: b }; })); },
       amps: function () { return AMPS.map(function (a) { return { value: a, label: a + "A" }; }); },
       breakerTypes: function () { return BREAKER_TYPES; },
+      breakerColors: function () {
+        return [{ value: "", label: "Automatic" }].concat(BREAKER_COLORS.map(function (c) { return { value: c[1], label: c[0] }; }));
+      },
       floors: function (blank) {
         return (blank ? [{ value: "", label: blank }] : []).concat(D().floors.map(function (f) { return { value: f.id, label: f.name }; }));
       },

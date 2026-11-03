@@ -49,7 +49,7 @@
       if (key === "paints") {
         return model.paints.map(function (p) {
           return {
-            Location: model.locationMap[p.locationId] ? model.locationMap[p.locationId].name : "",
+            Location: p.locationIds.filter(function (x) { return model.locationMap[x]; }).map(function (x) { return model.locationMap[x].name; }).join(", "),
             Color: p.name, Brand: p.brand, Code: p.code, Finish: p.finish, Surface: p.surface, Hex: p.hex, Notes: p.notes
           };
         });
