@@ -214,6 +214,70 @@ function schedulePush() {
   pushTimer = setTimeout(push, 600);
 }
 
+// ---- Home Screen widget summary
+//
+// The Claude Home Screen widget can't sign in, so the app publishes a tiny summary of the open
+// maintenance tasks (task name, where, due date and nothing else) to one Firestore document whose
+// name is a long random id. The rules let anyone who knows that exact address read it (get), but
+// not list or browse widgets/, and only household members write. The id lives in
+// households/homeops/meta/widget, readable only by the household, and is shown in Settings.
+const WIDGET_TASKS = 15;
+let widgetId = null;
+let widgetSent = "";
+let widgetBusy = false;
+
+async function ensureWidgetId() {
+  if (widgetId) {
+    return widgetId;
+  }
+  const ref = doc(db, "households", "homeops", "meta", "widget");
+  const snap = await getDoc(ref);
+  if (snap.exists() && snap.data().id) {
+    widgetId = snap.data().id;
+  } else {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    widgetId = Array.prototype.map.call(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+    await setDoc(ref, { id: widgetId, createdAt: serverTimestamp() });
+  }
+  cloud.widgetId = widgetId;
+  return widgetId;
+}
+
+function widgetSummary() {
+  const model = APP.Model.build(APP.State.data);
+  return JSON.stringify({
+    tasks: model.openTasks.filter(function (task) { return task.nextDue; }).slice(0, WIDGET_TASKS).map(function (task) {
+      return { n: task.name, s: task.subject, d: task.nextDue };
+    })
+  });
+}
+
+async function publishWidget() {
+  // Only the first home feeds the widget.
+  if (widgetBusy || homeId() !== "main" || !cloud.user) {
+    return;
+  }
+  widgetBusy = true;
+  try {
+    const hadId = Boolean(widgetId);
+    const id = await ensureWidgetId();
+    const json = widgetSummary();
+    if (json !== widgetSent) {
+      await setDoc(doc(db, "widgets", id), { json: json, updatedAt: serverTimestamp() });
+      widgetSent = json;
+    }
+    if (!hadId) {
+      refreshChrome();
+    }
+  } catch (error) {
+    // The widget is optional; a failure here (for example rules not deployed yet) never affects sync.
+    console.warn("Widget summary not published", error);
+  } finally {
+    widgetBusy = false;
+  }
+}
+
 function flush() {
   if (pushTimer) {
     push();
@@ -226,6 +290,8 @@ function push() {
   if (!cloud.ready) {
     return;
   }
+
+  publishWidget();
 
   const sections = sectionsFromState();
   const changed = Object.keys(sections).filter(function (key) {
