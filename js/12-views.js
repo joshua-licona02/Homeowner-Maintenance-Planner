@@ -153,6 +153,7 @@
     }
     if (C.user) {
       return group("Sync Across Devices", kv("Signed In", C.user.email) + kv("Status", status, { html: true }) +
+        kv("Widget ID", C.widgetId || "Publishing…") +
         (C.status === "error" ? actionRow("Try Again", "cloud-sign-in", "history") : "") +
         actionRow("Download Latest Cloud Backup", "cloud-download-backup", "download") +
         actionRow("Sign Out", "cloud-sign-out", "users"),
